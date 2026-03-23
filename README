@@ -1,0 +1,114 @@
+#include "pico/stdlib.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "semphr.h" // 必須包含信號量的標頭檔
+#include <stdio.h>
+
+#include "BlinkAgent.h"
+#include "BlinkWorker.h"
+#include "BlinkHeavy.h"
+
+// 標準任務優先級
+#define TASK_PRIORITY       ( tskIDLE_PRIORITY + 1UL )
+
+// 定義 LED 引腳
+int g_led_pins[16] = {0, 1, 2, 3, 4, 5, 6, 7,8,9,10,11,12,13,14,15};我先把led的數量增加到16顆看能不能造成overflow
+
+// --- Chapter 5: 宣告全域計數信號量 ---
+// 這裡設為全域變數，以便讓 BlinkWorker 等類別內部可以使用 (需在類別內用 extern 引用)
+SemaphoreHandle_t xLedSemaphore = NULL;
+
+void runTimeStats( ) {
+    TaskStatus_t *pxTaskStatusArray;
+    volatile UBaseType_t uxArraySize, x;
+    unsigned long ulTotalRunTime;
+
+    uxArraySize = uxTaskGetNumberOfTasks();
+    printf("\n--- 任務統計 (數量: %d) ---\n", uxArraySize);
+
+    pxTaskStatusArray = (TaskStatus_t *)pvPortMalloc( uxArraySize * sizeof( TaskStatus_t ) );
+
+    if( pxTaskStatusArray != NULL ){
+        uxArraySize = uxTaskGetSystemState( pxTaskStatusArray, uxArraySize, &ulTotalRunTime );
+        for( x = 0; x < uxArraySize; x++ ) {
+            printf("Task: %d \t cPri:%d \t hw:%d \t %s\n",
+                   pxTaskStatusArray[ x ].xTaskNumber ,
+                   pxTaskStatusArray[ x ].uxCurrentPriority ,
+                   pxTaskStatusArray[ x ].usStackHighWaterMark , // hw 接近 0 表示快崩潰了
+                   pxTaskStatusArray[ x ].pcTaskName
+            );
+        }
+        vPortFree( pxTaskStatusArray );
+    }
+
+    HeapStats_t heapStats;
+    vPortGetHeapStats(&heapStats);
+    printf("剩餘堆積 (HEAP): %d bytes\n", heapStats.xAvailableHeapSpaceInBytes);
+}
+
+/***
+ * Main task: 建立混合任務並限制資源
+ */
+void mainTask(void *params){
+    // --- Chapter 5: 初始化計數信號量 (Token=2) ---
+    // 限制同時閃爍的 LED 數量為 2
+    xLedSemaphore = xSemaphoreCreateCounting(2, 2);
+
+    printf("Main thread 啟動，正在分配混合任務...\n");
+
+    // --- Chapter 4: 建立混合功能任務 ---
+    // 我們直接建立 8 個任務，並分配遞減的優先級
+    
+    // 使用指標陣列管理，避免在 Stack 上分配過大對象
+    BlinkAgent* tasks[16];
+
+    for(int i = 0; i < 16; i++) {
+        char tName[16];
+        sprintf(tName, "Task_%d", i);
+
+        // 混合子專案功能 (Heavy, Worker, Agent)
+        if (i < 3) {
+            tasks[i] = new BlinkHeavy(g_led_pins[i]);
+        } else if (i < 6) {
+            tasks[i] = new BlinkWorker(g_led_pins[i]);
+        } else {
+            tasks[i] = new BlinkAgent(g_led_pins[i]);
+        }
+
+        // 啟動任務：優先級從高到低 (TASK_PRIORITY + 8 下降到 +1)
+        tasks[i]->start(tName, TASK_PRIORITY + (16- i));
+    }
+
+    while (true) {
+        runTimeStats(); 
+        vTaskDelay(pdMS_TO_TICKS(3000));
+    }
+}
+
+/***
+ * 啟動與排程
+ */
+void vLaunch( void) {
+    TaskHandle_t task;
+    
+    // --- Chapter 4: 系統邊界測試 (POC) ---
+    // 正常運行建議設為 512。
+    // 如果要製造「當機 (System Crash)」，請把 512 改成 100
+    xTaskCreate(mainTask, "MainThread", 512, NULL, TASK_PRIORITY, &task);
+
+    vTaskStartScheduler();
+}
+
+int main( void ) {
+    stdio_init_all();
+    sleep_ms(2000);
+    printf("系統啟動...\n");
+
+    vLaunch();
+    return 0;
+}
+
+
+
+
+這些是我今天第四章為了測試能是造成overflow，之後還會再用這程式測試
